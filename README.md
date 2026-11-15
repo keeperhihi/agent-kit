@@ -1,4 +1,4 @@
-# agent-kit
+# Agent-Kit
 
 我的 Claude Code 和 Codex 配置：全局指令、skills 和客户端偏好，一条命令装到本机。
 
@@ -6,10 +6,10 @@
 | --- | --- |
 | 全局指令 | `instructions.md` |
 | skills | `skills/`；第三方的放在 `vendor/skills/` |
-| Claude Code 偏好和状态栏 | `claude/` |
-| Codex 偏好 | `codex/config.toml` |
+| CC 偏好 | `claude/` |
+| Codex 偏好 | `codex` |
 | 网关适配 | `gateways/` |
-| Claude Code、Codex 本身的安装和更新 | `update.sh`、`update.ps1` |
+| CC、Codex 安装和更新 | `update.sh`、`update.ps1` |
 
 ## 安装
 
@@ -21,7 +21,7 @@
 ./install.sh --copy     # 复制文件而不是链接，装完可以删掉仓库
 ```
 
-装完之后（用不用网关都一样）：
+装完之后：
 
 - `CLAUDE.md`、`AGENTS.md` 和各个 skill 都链接到仓库，改仓库里的文件立即生效，增删 skill 后再运行一次安装。
   用 `--copy` 时是复制进去的：重装会用仓库内容覆盖它们，回滚会删掉它们，在上面做的修改都不会保留。
