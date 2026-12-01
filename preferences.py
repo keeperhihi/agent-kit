@@ -8,9 +8,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import sys
 import tempfile
+import time
 
 try:
     import tomlkit
@@ -23,9 +26,10 @@ FILES = {
     "claude": ("settings.json", "plugins/claude-hud/config.json"),
     "codex": ("config.toml",),
 }
-STATE = Path(".agent-kit/preferences.json")
-RESOURCE_STATE = Path(".agent-kit/resources.json")
-RESOURCE_BACKUPS = Path(".agent-kit/resource-backups")
+STATE = ".agent-kit/preferences.json"
+BACKUPS = Path(".agent-kit/backups")
+KEEP_BACKUPS = 10
+BACKUP_NAME = re.compile(r"\d{8}-\d{6}(\.\d+)?")
 INSTRUCTIONS = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
 # Entries a client maintains in its own skills directory, besides hidden ones such as Codex's
 # bundled .system: Claude Code keeps the skills synced from the account in skills/synced.
@@ -33,6 +37,9 @@ CLIENT_SKILLS = {"claude": {"synced"}, "codex": set()}
 # Firecrawl's skills drive its CLI, so they are linked only where the firecrawl command exists.
 FIRECRAWL_SETUP = "npx -y firecrawl-cli@1.19.27 init -y --browser --skip-skills"
 MISSING = object()
+# What a path in a client directory becomes: ("text", content, mode or None), ("link", source),
+# ("copy", source), ("backup", entry saved in a backup), or ABSENT.
+ABSENT = ("absent",)
 
 
 def plain(value):
@@ -154,50 +161,45 @@ def atomic_write(path, text):
 
 
 def restore_field(document, entry, kind):
-    path = entry["path"]
     # Leave edits made by the client or another tool after our last application.
-    applied = [entry["applied"]] + entry.get("previous", [])
-    if packed(get(document, path), kind) not in applied:
+    if packed(get(document, entry["path"]), kind) != entry["applied"]:
         return
     original = unpacked(entry["original"], kind)
     if original is MISSING:
-        remove(document, path)
+        remove(document, entry["path"])
     else:
-        put(document, path, original, [])
+        put(document, entry["path"], original, [])
 
 
-def plan(client, directory, restore, overrides=None):
+def plan_preferences(client, directory, overrides):
+    """Merge the repository's preference fields into the client's files.
+
+    The record keeps each field's value from before agent-kit first set it, so a field the
+    repository stops setting goes back to that value unless something else has changed it since.
+    """
     state_path = directory / STATE
     state = read_document(state_path, "json")
     if state and state.get("version") != 1:
         raise ValueError("unsupported preference record: " + str(state_path))
-    if restore and not state:
-        return None
     records = state.get("files", {})
     if any(relative not in FILES[client] for relative in records):
         raise ValueError("unexpected file in preference record: " + str(state_path))
 
-    changes = []
+    changes = {}
     new_records = {}
-    pending_records = copy.deepcopy(records)
     for relative in FILES[client]:
         target = directory / relative
         kind = "toml" if target.suffix == ".toml" else "json"
         source = REPO / client / relative
-        extra = (overrides or {}).get(relative, {}) if not restore else {}
+        extra = overrides.get(relative, {})
         old = records.get(relative)
-        if restore and old is None:
-            continue
-        if not restore and not source.exists() and old is None and not extra:
+        if not source.exists() and old is None and not extra:
             continue
         document = read_document(target, kind)
         before = dump(document, kind)
-        old = copy.deepcopy(old) if old else {
-            "existed": target.exists(), "created": [], "fields": []
-        }
+        old = copy.deepcopy(old) if old else {"existed": target.exists(), "created": [], "fields": []}
         entries = {tuple(entry["path"]): entry for entry in old["fields"]}
-        patch = {} if restore or not source.exists() else read_document(source, kind)
-        desired = dict(leaves(patch))
+        desired = dict(leaves(read_document(source, kind))) if source.exists() else {}
         additions = dict(extra.get("set", {}))
         additions.update({tuple(path): MISSING for path in extra.get("remove", [])})
         for path, value in additions.items():
@@ -215,69 +217,24 @@ def plan(client, directory, restore, overrides=None):
 
         for path, value in desired.items():
             if path not in entries:
-                entries[path] = {
-                    "path": list(path), "original": packed(get(document, path), kind)
-                }
+                entries[path] = {"path": list(path), "original": packed(get(document, path), kind)}
             if value is MISSING:
                 remove(document, path)
             else:
                 put(document, path, value, old["created"])
-            applied = packed(get(document, path), kind)
-            previous = entries[path].get("applied")
-            if previous is not None and previous != applied:
-                candidates = entries[path].setdefault("previous", [])
-                if previous not in candidates:
-                    candidates.append(previous)
-            entries[path]["applied"] = applied
-
-        # A failed write must retain both the old and intended applied values,
-        # and fields being released, until the live files have been written.
-        pending = copy.deepcopy(old)
-        pending_fields = {
-            tuple(entry["path"]): entry
-            for entry in pending_records.get(relative, {}).get("fields", [])
-        }
-        pending_fields.update(copy.deepcopy(entries))
-        pending["fields"] = list(pending_fields.values())
-        for parent in pending_records.get(relative, {}).get("created", []):
-            if parent not in pending["created"]:
-                pending["created"].append(parent)
-        pending_records[relative] = pending
+            entries[path]["applied"] = packed(get(document, path), kind)
 
         after = dump(document, kind)
         if not entries and not old["existed"] and not document and (kind == "json" or not after.strip()):
-            changes.append((target, None))
+            changes[relative] = ABSENT
         elif after != before or (entries and not target.exists()):
-            changes.append((target, after))
+            changes[relative] = ("text", after, None)
         if entries:
-            for entry in entries.values():
-                entry.pop("previous", None)
             old["fields"] = list(entries.values())
             new_records[relative] = old
 
-    next_state = {"version": 1, "files": new_records}
-    pending_state = {"version": 1, "files": pending_records}
-    return client, state_path, next_state, pending_state, changes
-
-
-def apply(prepared, restore):
-    client, state_path, next_state, pending_state, changes = prepared
-    if not restore:
-        # Save originals before changing preferences, including partial installs.
-        atomic_write(state_path, dump(pending_state, "json"))
-    for path, text in changes:
-        if text is None:
-            path.unlink(missing_ok=True)
-        else:
-            atomic_write(path, text)
-        print("  " + str(path))
-    if restore:
-        state_path.unlink()
-        if not any(state_path.parent.iterdir()):
-            state_path.parent.rmdir()
-    else:
-        atomic_write(state_path, dump(next_state, "json"))
-    print(("Restored " if restore else "Applied ") + client + " preferences")
+    changes[STATE] = ("text", dump({"version": 1, "files": new_records}, "json"), None) if new_records else ABSENT
+    return changes
 
 
 def repository_skills():
@@ -294,15 +251,23 @@ def repository_skills():
     return skills
 
 
-def resource_sources(client, skills):
+def plan_resources(client, directory, skills, copied):
+    """Link, or copy, the instructions and the repository's skills. The skills directory keeps
+    only these and what the client maintains itself."""
     instructions = REPO / "instructions.md"
     if not instructions.is_file():
         raise ValueError("missing instructions: " + str(instructions))
-    return {INSTRUCTIONS[client]: instructions, **{"skills/" + name: path for name, path in skills.items()}}
-
-
-def resource_link(path, entry):
-    return path.is_symlink() and os.readlink(path) in [entry["source"], *entry.get("previous", [])]
+    kind = "copy" if copied else "link"
+    changes = {INSTRUCTIONS[client]: (kind, instructions)}
+    changes.update({"skills/" + name: (kind, path) for name, path in skills.items()})
+    folder = directory / "skills"
+    if folder.is_dir() and not folder.is_symlink():
+        for entry in sorted(folder.iterdir()):
+            relative = "skills/" + entry.name
+            if not entry.name.startswith(".") and entry.name not in CLIENT_SKILLS[client] \
+                    and relative not in changes:
+                changes[relative] = ABSENT
+    return changes
 
 
 def same_tree(left, right):
@@ -313,6 +278,99 @@ def same_tree(left, right):
         return names == {path.name for path in right.iterdir()} and all(
             same_tree(left / name, right / name) for name in names)
     return left.is_file() and right.is_file() and filecmp.cmp(left, right, shallow=False)
+
+
+def unchanged(path, change):
+    kind = change[0]
+    if kind == "absent":
+        return not path.exists() and not path.is_symlink()
+    if kind == "text":
+        return (path.is_file() and not path.is_symlink() and path.read_bytes() == change[1].encode("utf-8")
+                and (change[2] is None or stat.S_IMODE(path.stat().st_mode) == change[2]))
+    if kind == "link":
+        return path.is_symlink() and os.readlink(path) == str(change[1])
+    if kind == "copy":
+        return not path.is_symlink() and same_tree(path, change[1])
+    return False
+
+
+def backup_key(path):
+    stamp, _, number = path.name.partition(".")
+    return stamp, int(number or 1)
+
+
+def list_backups(directory):
+    """A client's backups, oldest first."""
+    folder = directory / BACKUPS
+    if not folder.is_dir():
+        return []
+    return sorted((path for path in folder.iterdir() if BACKUP_NAME.fullmatch(path.name)
+                   and path.is_dir() and not path.is_symlink()), key=backup_key)
+
+
+def next_backup_name(directories):
+    """Name a run's backups after the local time. Within the same second, or after the clock
+    went back, number on from the newest backup so that the newest always sorts last."""
+    name = time.strftime("%Y%m%d-%H%M%S")
+    newest = max((backups[-1] for backups in map(list_backups, directories) if backups),
+                 key=backup_key, default=None)
+    if newest is not None and name <= backup_key(newest)[0]:
+        stamp, number = backup_key(newest)
+        name = stamp + "." + str(number + 1)
+    return name
+
+
+def commit_backup(directory, relatives, name):
+    """Save the current version of every path about to change, before any of them is written.
+
+    Regular files are copied now; links and directories are moved in right before they are
+    replaced. Paths that do not exist yet are listed in `absent`.
+    """
+    folder = directory / BACKUPS
+    folder.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".pending.", dir=folder))
+    try:
+        absent = []
+        for relative in relatives:
+            path = directory / relative
+            if not path.exists() and not path.is_symlink():
+                absent.append(relative)
+            elif path.is_file() and not path.is_symlink():
+                (staging / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, staging / relative)
+        if absent:
+            (staging / "absent").write_text("".join(relative + "\n" for relative in absent), encoding="utf-8")
+        backup = folder / name
+        staging.rename(backup)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return backup
+
+
+def backup_contents(backup):
+    """The paths a backup holds and the ones it lists as absent. Each skill is one entry;
+    elsewhere every file or link is."""
+    entries = []
+
+    def visit(folder, prefix):
+        for path in sorted(folder.iterdir()):
+            relative = prefix + path.name
+            if relative == "absent":
+                continue
+            if prefix == "skills/" or path.is_symlink() or not path.is_dir():
+                entries.append(relative)
+            else:
+                visit(path, relative + "/")
+
+    visit(backup, "")
+    listed = backup / "absent"
+    absent = listed.read_text(encoding="utf-8").splitlines() if listed.is_file() else []
+    for relative in [*entries, *absent]:
+        if Path(relative).is_absolute() or "\\" in relative or any(
+                part in ["", ".", ".."] for part in relative.split("/")):
+            raise ValueError("unexpected path in backup: " + str(backup))
+    return entries, absent
 
 
 def place_resource(target, source, copied):
@@ -331,125 +389,70 @@ def place_resource(target, source, copied):
         staged.rename(target)
 
 
-def plan_resources(client, directory, restore, skills, copied):
-    state_path = directory / RESOURCE_STATE
-    state = read_document(state_path, "json")
-    if state and state.get("version") != 1:
-        raise ValueError("unsupported resource record: " + str(state_path))
-    if restore and not state:
-        return None
-    records = copy.deepcopy(state.get("links", {}))
-    desired = {} if restore else resource_sources(client, skills)
-    for relative in records:
-        parts = relative.split("/")
-        if relative != INSTRUCTIONS[client] and not (
-                len(parts) == 2 and parts[0] == "skills" and parts[1] not in ["", ".", ".."]
-                and "\\" not in parts[1]):
-            raise ValueError("unexpected resource in record: " + str(state_path))
-
-    # The skills directory keeps only the repository's skills and what the client maintains itself.
-    others = []
-    skills = directory / "skills"
-    if not restore and skills.is_dir() and not skills.is_symlink():
-        others = ["skills/" + entry.name for entry in sorted(skills.iterdir())
-                  if not entry.name.startswith(".") and entry.name not in CLIENT_SKILLS[client]]
-
-    for relative in dict.fromkeys([*records, *desired, *others]):
-        target = directory / relative
-        saved = directory / RESOURCE_BACKUPS / relative
-        regular_parents(target)
-        regular_parents(saved)
-        old = records.get(relative)
-        source = desired.get(relative)
-        if old is None:
-            if saved.exists() or saved.is_symlink():
-                raise ValueError("resource backup already exists: " + str(saved))
-            # Whatever is there, a copy, local edits or a link elsewhere, moves to the backup as it is.
-            old = records[relative] = {"source": None, "original": target.exists() or target.is_symlink()}
-        if source is not None and old["source"] != str(source):
-            if old["source"] is not None:
-                old.setdefault("previous", []).append(old["source"])
-            old["source"] = str(source)
-        if copied and source is not None:
-            old["copied"] = True
-    return client, directory, records, desired, copied
-
-
-def discard_resource(path):
-    if path.is_symlink() or path.is_file():
+def write(path, change):
+    kind = change[0]
+    if kind == "text":
+        atomic_write(path, change[1])
+        if change[2] is not None:
+            path.chmod(change[2])
+    elif kind in ["link", "copy"]:
+        place_resource(path, change[1], kind == "copy")
+    elif kind == "backup":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if change[1].is_dir() and not change[1].is_symlink() and path.exists():
+            path.unlink()
+        os.replace(change[1], path)
+    elif path.exists():
         path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
 
 
-def apply_resources(prepared, restore):
-    client, directory, records, desired, copied = prepared
-    state_path = directory / RESOURCE_STATE
-    backups = directory / RESOURCE_BACKUPS
-    # Keep ownership and the original's presence before moving any live path. Previous link
-    # destinations and the copy marker let rollback recover an interrupted relink or switch.
-    if not restore:
-        atomic_write(state_path, dump({"version": 1, "links": records}, "json"))
-    for relative, entry in list(records.items()):
-        target = directory / relative
-        saved = backups / relative
-        source = desired.get(relative)
-        present = target.exists() or target.is_symlink()
-        # A copy cannot be told apart from later edits, so whatever sits on a copied path is ours.
-        ours = present if entry.get("copied") else resource_link(target, entry)
-        if restore:
-            if ours:
-                discard_resource(target)
-            # A file or link the user put there afterwards stays in place.
-            if not target.exists() and not target.is_symlink() and (saved.exists() or saved.is_symlink()):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                saved.rename(target)
-            else:
-                discard_resource(saved)
-            del records[relative]
-            print("  " + str(target))
-            continue
-        note = None
-        if present and entry["original"] and not saved.exists() and not saved.is_symlink():
-            # The first takeover, or one interrupted before the original moved.
-            saved.parent.mkdir(parents=True, exist_ok=True)
-            target.rename(saved)
-            note = " (moved to backup)"
-        elif present and not ours:
-            # Only the first original is kept; whatever took its place since then goes.
-            discard_resource(target)
-            note = " (removed)"
-        if source is None:
-            if note is None and ours:
-                discard_resource(target)
-                note = " (removed)"
-            # The original, if any, stays in the backup until a restore.
-            if entry["original"]:
-                records[relative] = {"source": None, "original": True}
-            else:
-                del records[relative]
-        else:
-            if copied:
-                current = not target.is_symlink() and same_tree(target, source)
-            else:
-                current = target.is_symlink() and os.readlink(target) == str(source)
-            if not current:
-                place_resource(target, source, copied)
-                note = ""
-        if note is not None:
-            print("  " + str(target) + note)
-    if records:
-        for entry in records.values():
-            entry.pop("previous", None)
-            if not (copied and entry["source"] is not None):
-                entry.pop("copied", None)
-        atomic_write(state_path, dump({"version": 1, "links": records}, "json"))
-    else:
-        state_path.unlink(missing_ok=True)
-    for path in [backups / "skills", backups, state_path.parent]:
-        if path.is_dir() and not any(path.iterdir()):
-            path.rmdir()
-    print(("Restored " if restore else "Copied " if copied else "Linked ") + client + " resources")
+def apply(plans, name):
+    """Write what differs in each client directory after saving the versions it replaces."""
+    pending = {}
+    for directory, changes in plans.items():
+        changed = {relative: change for relative, change in changes.items()
+                   if not unchanged(directory / relative, change)}
+        if changed:
+            for relative in changed:
+                regular_parents(directory / relative)
+            regular_parents(directory / BACKUPS / name)
+            pending[directory] = changed
+    backups = {directory: commit_backup(directory, changed, name) for directory, changed in pending.items()}
+    for directory, changed in pending.items():
+        # Records are written after the files they describe.
+        for relative in sorted(changed, key=lambda relative: relative.startswith(".agent-kit/")):
+            path = directory / relative
+            if path.is_symlink() or path.is_dir():
+                (backups[directory] / relative).parent.mkdir(parents=True, exist_ok=True)
+                path.rename(backups[directory] / relative)
+            write(path, changed[relative])
+    return {directory: (backups[directory], sorted(changed)) for directory, changed in pending.items()}
+
+
+def restore(clients, directories, name):
+    """Swap the newest install's backups back into the clients it changed. What they replace
+    becomes the newest backup, so restoring again redoes the install."""
+    backups = {client: list_backups(directories[client]) for client in clients}
+    newest = max((items[-1] for items in backups.values() if items), key=backup_key, default=None)
+    if newest is None:
+        raise ValueError("no backup to restore")
+    restoring = {directories[client]: items[-1] for client, items in backups.items()
+                 if items[-1:] and items[-1].name == newest.name}
+    plans = {}
+    for directory, backup in restoring.items():
+        entries, absent = backup_contents(backup)
+        plans[directory] = {relative: ABSENT for relative in absent}
+        plans[directory].update({relative: ("backup", backup / relative) for relative in entries})
+    done = apply(plans, name)
+    for directory, backup in restoring.items():
+        shutil.rmtree(backup)
+        print("Restored " + str(directory) + " from backup " + backup.name)
+        if directory in done:
+            saved, changed = done[directory]
+            for relative in changed:
+                print("  " + relative)
+            print("  Replaced versions: " + str(saved))
+    print("Restore again to switch back.")
 
 
 def load_adapter(name):
@@ -472,7 +475,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
     parser.add_argument("clients", nargs="*", metavar="{claude,codex}")
     parser.add_argument("-r", "--restore", action="store_true",
-                        help="put everything back as it was before the first install")
+                        help="undo the latest install; restore again to redo it")
     parser.add_argument("--copy", action="store_true",
                         help="copy instructions and skills instead of linking them, so the repository can be removed")
     adapter = load_adapter(selected.gateway) if selected.gateway else None
@@ -489,46 +492,51 @@ def main():
         "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve(),
         "codex": Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve(),
     }
+    name = next_backup_name(directories.values())
+    if args.restore:
+        restore(clients, directories, name)
+        return
+
+    # Plan every configuration, resource and credential change before writing.
+    plans = {client: {} for client in clients}
     # A gateway records what it wrote outside the preference fields, such as a replaced login.
-    # Restoring, or installing without that gateway, puts those back.
-    releases = []
+    # Installing without that gateway puts those back.
     for client in clients:
         for state in sorted((directories[client] / ".agent-kit/gateways").glob("*.json")):
             regular(state)
-            if args.restore or state.stem != args.gateway:
+            if state.stem != args.gateway:
                 owner = load_adapter(state.stem)
                 if owner is None:
                     raise ValueError("no gateway adapter for " + str(state))
-                releases.append((owner, owner.release(directories[client], read_document)))
-    overrides, gateway_plan = ({}, None) if adapter is None or args.restore else adapter.prepare(
-        args, clients, directories, read_document)
-    # Prepare every configuration, resource and credential change before writing.
-    prepared = [plan(client, directories[client], args.restore, overrides.get(client)) for client in clients]
-    skills, skipped = {}, []
-    if not args.restore:
-        skills = repository_skills()
-        if not shutil.which("firecrawl"):
-            skipped = [name for name in skills if name == "firecrawl" or name.startswith("firecrawl-")]
-        for name in skipped:
-            del skills[name]
-    resources = [plan_resources(client, directories[client], args.restore, skills, args.copy) for client in clients]
-    if args.restore and not any([*prepared, *resources, *releases]):
-        raise ValueError("no installation record; old whole-file backups are not restored")
-    if not args.restore:
-        for owner, item in releases:
-            owner.apply(item, atomic_write)
-        if gateway_plan is not None:
-            adapter.apply(gateway_plan, atomic_write)
-    for item in prepared:
-        if item is not None:
-            apply(item, args.restore)
-    for item in resources:
-        if item is not None:
-            apply_resources(item, args.restore)
-    if args.restore:
-        for owner, item in releases:
-            owner.apply(item, atomic_write)
-    if args.gateway and not args.restore:
+                plans[client].update(owner.release(directories[client], read_document))
+    overrides, files = ({}, {}) if adapter is None else adapter.prepare(args, clients, directories, read_document)
+    for client, changes in files.items():
+        plans[client].update(changes)
+    skills = repository_skills()
+    skipped = [] if shutil.which("firecrawl") else [
+        skill for skill in skills if skill == "firecrawl" or skill.startswith("firecrawl-")]
+    for skill in skipped:
+        del skills[skill]
+    for client in clients:
+        plans[client].update(plan_preferences(client, directories[client], overrides.get(client, {})))
+        plans[client].update(plan_resources(client, directories[client], skills, args.copy))
+
+    done = apply({directories[client]: plans[client] for client in clients}, name)
+    for client in clients:
+        directory = directories[client]
+        if directory not in done:
+            print(str(directory) + " is up to date")
+            continue
+        saved, changed = done[directory]
+        for old in list_backups(directory)[:-KEEP_BACKUPS]:
+            shutil.rmtree(old)
+        print("Updated " + str(directory))
+        for relative in changed:
+            print("  " + relative)
+        print("  Previous versions: " + str(saved))
+    if done:
+        print("Undo this install with -r (-Restore for install.ps1).")
+    if args.gateway:
         gateway_dir = REPO / "gateways" / args.gateway
         print("Gateway integration: " + read_document(gateway_dir / "gateway.json", "json")["name"])
         print("  Setup: " + str(gateway_dir / "README.md"))

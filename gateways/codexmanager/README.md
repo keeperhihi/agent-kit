@@ -25,9 +25,11 @@ key 也可以放在环境变量 `CODEXMANAGER_API_KEY` 里。两者都不给时�
 
 - `config.toml` 选用 `cm` 提供方、改用文件保存登录，并去掉其他网关的入口和模型目录
   （`openai_base_url`、`model_catalog_json`）。模型、上下文窗口、MCP 等其他设置不变。
-- `auth.json` 换成用网关 key 登录。第一次替换前的登录备份在 `~/.codex/.agent-kit/gateways/codexmanager.json`。
+- `auth.json` 换成用网关 key 登录，接入前的登录记在 `~/.codex/.agent-kit/gateways/codexmanager.json`。
 
-## 换成别的方式或回滚
+## 换成别的方式或撤销
 
-直接用新的方式重装，比如 `./install.sh codex` 或 `./install.sh codex --gateway magpie`；回滚用 `./install.sh -r`。
-两种情况都会撤掉上面这些配置，并换回接入前的登录；如果之后你自己重新登录过，就保留新的登录。
+直接用新的方式重装，比如 `./install.sh codex` 或 `./install.sh codex --gateway magpie`。这会撤掉上面这些配置，
+并换回接入前的登录；如果之后你自己重新登录过，就保留新的登录。
+
+`./install.sh -r` 撤销最近一次安装，`config.toml` 和 `auth.json` 整个换回那次安装之前的样子。

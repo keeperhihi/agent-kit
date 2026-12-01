@@ -30,6 +30,7 @@ try {
     $Config = Join-Path $Codex 'config.toml'
     $Auth = Join-Path $Codex 'auth.json'
     Write-Text $Config "model = `"magpie/test`"`napproval_policy = `"on-request`"`n"
+    $OriginalConfig = Read-Text $Config
     Write-Text $Auth '{"auth_mode":"chatgpt","tokens":{"access_token":"test"}}'
     $OriginalAuth = Read-Text $Auth
     $Instructions = Join-Path $Codex 'AGENTS.md'
@@ -46,13 +47,16 @@ try {
     Assert ((Read-Text (Join-Path $Codex 'skills/example/SKILL.md')) -eq "# Example`n") 'skills copied'
     & $Installer -Gateway magpie -Copy
     Write-Text $Config ((Read-Text $Config).Replace('magpie/test', 'magpie/changed'))
+    # Only the first install changed anything, so restoring puts the files back as they were.
     & $Installer -Restore
-    Assert ((Read-Text $Config).Contains('model = "magpie/changed"')) 'changed model survives restore'
-    Assert ((Read-Text $Config).Contains('approval_policy = "on-request"')) 'first preference restored'
+    Assert ((Read-Text $Config) -eq $OriginalConfig) 'config restored as before the install'
     Assert ((Read-Text $Auth) -eq $OriginalAuth) 'restore preserves login'
     Assert ((Read-Text $Instructions) -eq "# My instructions`n") 'original instructions restored'
     Assert (-not (Test-Path (Join-Path $Codex 'skills/example'))) 'copied skills removed'
-    Assert (-not (Test-Path (Join-Path $Codex '.agent-kit'))) 'installation records removed'
+    Assert (-not (Test-Path (Join-Path $Codex '.agent-kit/preferences.json'))) 'preference record removed'
+    & $Installer -Restore
+    Assert ((Read-Text $Config).Contains('model = "magpie/changed"')) 'restoring again brings back the replaced files'
+    Assert ((Read-Text $Config).Contains('approval_policy = "never"')) 'restoring again redoes the install'
     Write-Host "PASS: $Checks checks through install.ps1"
 } finally {
     $env:CODEX_HOME = $OldCodexHome

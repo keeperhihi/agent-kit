@@ -55,6 +55,24 @@ class InstallerTest(unittest.TestCase):
     def toml(self):
         return tomlkit.parse((self.codex / "config.toml").read_text())
 
+    def backups(self, directory):
+        """A client's backups, oldest first."""
+        folder = directory / ".agent-kit/backups"
+
+        def key(path):
+            stamp, _, number = path.name.partition(".")
+            return stamp, int(number or 1)
+
+        return sorted((path for path in folder.iterdir() if not path.name.startswith(".")), key=key) \
+            if folder.is_dir() else []
+
+    def snapshot(self, path):
+        if path.is_symlink():
+            return "link", os.readlink(path)
+        if path.is_dir():
+            return "directory", {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+        return ("file", path.read_bytes()) if path.exists() else ("absent", None)
+
 
 class ReadyInstallerTest(InstallerTest):
     @classmethod
@@ -109,8 +127,10 @@ trust_level = "trusted"
         for path, content in [*self.untouched.items(), *(self.originals.items() if restored else [])]:
             self.assertEqual(path.read_bytes(), content, str(path))
 
-    def test_apply_reapply_and_restore_preserve_magpie(self):
+    def test_reinstall_preserves_magpie_and_restore_undoes_the_install(self):
         self.existing()
+        config = (self.codex / "config.toml").read_bytes()
+        settings = (self.claude / "settings.json").read_bytes()
         self.run_installer()
         cc = self.json(self.claude / "settings.json")
         self.assertEqual(cc["theme"], "dark")
@@ -122,7 +142,8 @@ trust_level = "trusted"
         self.assertIn("# Gateway owned by Magpie", (self.codex / "config.toml").read_text())
         self.assertIn("# personal preference", (self.codex / "config.toml").read_text())
         before = (self.codex / "config.toml").read_bytes()
-        self.run_installer()
+        result = self.run_installer()
+        self.assertEqual(result.stdout.count("is up to date"), 2)
         self.assertEqual((self.codex / "config.toml").read_bytes(), before)
         # Magpie changes its route while the personal preference installer is in use.
         text = (self.codex / "config.toml").read_text().replace('codex/gpt-6-astra', 'deepseek/deepseek-flash')
@@ -133,15 +154,17 @@ trust_level = "trusted"
         for directory, name in [(self.claude, "CLAUDE.md"), (self.codex, "AGENTS.md")]:
             self.assertEqual((directory / name).resolve(), self.repo / "instructions.md")
         self.assertEqual((self.codex / "skills/example").resolve(), self.repo / "skills/example")
+        # Only the first install changed anything, so restoring puts every file back as it was.
+        # Magpie's later route change moves into the new backup.
         self.run_installer("-r")
-        self.assertEqual(self.toml()["model"], "deepseek/deepseek-flash")
-        self.assertEqual(self.toml()["approval_policy"], "on-request")
-        self.assertEqual(self.toml()["desktop"]["appearanceTheme"], "dark")
-        self.assertEqual(self.json(self.claude / "settings.json")["theme"], "light")
+        self.assertEqual((self.codex / "config.toml").read_bytes(), config)
+        self.assertEqual((self.claude / "settings.json").read_bytes(), settings)
         self.assert_untouched(restored=True)
         self.assertFalse((self.codex / ".agent-kit/preferences.json").exists())
+        self.assertIn("deepseek/deepseek-flash", (self.backups(self.codex)[-1] / "config.toml").read_text())
 
-    def test_fresh_install_and_restore(self):
+    def test_fresh_install_restore_and_redo(self):
+        self.run_installer("-r", success=False)
         self.run_installer()
         for directory, name in [(self.claude, "CLAUDE.md"), (self.codex, "AGENTS.md")]:
             self.assertEqual((directory / name).resolve(), self.repo / "instructions.md")
@@ -149,19 +172,29 @@ trust_level = "trusted"
         self.assertFalse((self.codex / "auth.json").exists())
         self.run_installer("-r")
         for directory in [self.claude, self.codex]:
-            for relative in ["settings.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills/example"]:
+            for relative in ["settings.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills/example",
+                             ".agent-kit/preferences.json"]:
                 self.assertFalse((directory / relative).exists())
-        self.run_installer("-r", success=False)
+            self.assertEqual(len(self.backups(directory)), 1)
+        # Restoring again redoes the install.
+        self.run_installer("-r")
+        for directory, name in [(self.claude, "CLAUDE.md"), (self.codex, "AGENTS.md")]:
+            self.assertEqual((directory / name).resolve(), self.repo / "instructions.md")
+        self.assertEqual(self.json(self.claude / "settings.json")["theme"], "dark")
+        self.assertEqual(self.toml()["approval_policy"], "never")
 
-    def test_restore_keeps_later_edits_and_new_siblings(self):
+    def test_restore_moves_later_edits_into_the_backup(self):
         self.run_installer()
         cc = self.json(self.claude / "settings.json")
         cc["theme"] = "system"
         cc["env"]["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:3425"
         self.write(self.claude / "settings.json", json.dumps(cc))
+        edited = (self.claude / "settings.json").read_bytes()
         self.run_installer("-r")
-        self.assertEqual(self.json(self.claude / "settings.json"), {
-            "theme": "system", "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3425"}})
+        self.assertFalse((self.claude / "settings.json").exists())
+        self.assertEqual((self.backups(self.claude)[-1] / "settings.json").read_bytes(), edited)
+        self.run_installer("-r")
+        self.assertEqual((self.claude / "settings.json").read_bytes(), edited)
 
     def test_removed_preference_releases_only_that_field(self):
         self.existing()
@@ -184,21 +217,25 @@ trust_level = "trusted"
         self.assert_untouched()
 
     @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
-    def test_failed_reinstall_can_restore_original_preferences(self):
+    def test_failed_install_can_be_undone(self):
         self.existing()
         self.run_installer()
-        # Reapply a changed preference and release another; fail after the
-        # record is written but before the live TOML can be replaced.
+        settings = (self.claude / "settings.json").read_bytes()
+        config = (self.codex / "config.toml").read_bytes()
+        # Both clients change; Claude Code's file is written, then Codex's cannot be.
+        self.write(self.repo / "claude/settings.json", '{"theme":"light-daltonized"}')
         self.write(self.repo / "codex/config.toml", 'approval_policy = "untrusted"\n')
         self.codex.chmod(0o500)
         try:
-            self.run_installer("codex", success=False)
+            self.run_installer(success=False)
         finally:
             self.codex.chmod(0o700)
+        self.assertEqual(self.json(self.claude / "settings.json")["theme"], "light-daltonized")
+        self.assertEqual((self.codex / "config.toml").read_bytes(), config)
         self.run_installer("-r")
-        self.assertEqual(self.toml()["approval_policy"], "on-request")
-        self.assertEqual(self.toml()["desktop"]["appearanceTheme"], "dark")
-        self.assert_untouched(restored=True)
+        self.assertEqual((self.claude / "settings.json").read_bytes(), settings)
+        self.assertEqual((self.codex / "config.toml").read_bytes(), config)
+        self.assert_untouched()
 
     def test_invalid_live_config_prevents_all_selected_writes(self):
         self.existing()
@@ -216,19 +253,14 @@ trust_level = "trusted"
         self.assertEqual((self.claude / "settings.json").read_bytes(), before)
         self.assertFalse(self.codex.exists())
 
-    def test_old_installer_state_and_dangling_links_survive_install_and_restore(self):
+    def test_dangling_instruction_link_is_backed_up_and_restored(self):
         self.existing()
-        old = self.codex / ".agent-kit/original/config.toml"
-        self.write(old, 'model_provider = "cm"')
-        self.write(self.codex / ".agent-kit/managed", "config.toml\nauth.json\nAGENTS.md\n")
         (self.codex / "AGENTS.md").unlink()
         (self.codex / "AGENTS.md").symlink_to(self.repo / "codex/AGENTS.md")
         self.run_installer()
+        self.assertEqual(os.readlink(self.backups(self.codex)[-1] / "AGENTS.md"), str(self.repo / "codex/AGENTS.md"))
         self.run_installer("-r")
-        self.assertEqual(old.read_text(), 'model_provider = "cm"')
-        self.assertEqual(self.toml()["model"], "codex/gpt-6-astra")
-        self.assertTrue((self.codex / "AGENTS.md").is_symlink())
-        self.run_installer("-r", success=False)
+        self.assertEqual(os.readlink(self.codex / "AGENTS.md"), str(self.repo / "codex/AGENTS.md"))
 
     def test_selected_client_and_removed_options(self):
         self.run_installer("codex")
@@ -276,6 +308,57 @@ trust_level = "trusted"
         self.assertEqual((self.claude / "CLAUDE.md").resolve(), self.repo / "instructions.md")
 
 
+class BackupTest(ReadyInstallerTest):
+    def test_backups_hold_only_what_changed(self):
+        self.write(self.claude / "settings.json", '{"model":"opus"}')
+        self.run_installer()
+        self.assertEqual((self.backups(self.claude)[-1] / "settings.json").read_text(), '{"model":"opus"}')
+        # A fresh client lists everything the install created as absent.
+        self.assertEqual(sorted((self.backups(self.codex)[-1] / "absent").read_text().splitlines()), [
+            ".agent-kit/preferences.json", "AGENTS.md", "config.toml", "skills/example", "skills/vendor-example"])
+        result = self.run_installer()
+        self.assertEqual(result.stdout.count("is up to date"), 2)
+        self.assertEqual([len(self.backups(directory)) for directory in [self.claude, self.codex]], [1, 1])
+        # Changing one preference backs up just that file and its record.
+        self.write(self.repo / "claude/settings.json", '{"theme":"light"}')
+        result = self.run_installer()
+        backup = self.backups(self.claude)[-1]
+        self.assertEqual(sorted(str(path.relative_to(backup)) for path in backup.rglob("*") if path.is_file()),
+                         [".agent-kit/preferences.json", "settings.json"])
+        self.assertIn("  settings.json\n", result.stdout)
+        self.assertIn(str(self.codex) + " is up to date", result.stdout)
+        self.assertEqual(len(self.backups(self.codex)), 1)
+
+    def test_restore_touches_only_the_clients_of_the_latest_install(self):
+        self.run_installer()
+        settings = self.snapshot(self.claude / "settings.json")
+        self.write(self.repo / "codex/config.toml", 'approval_policy = "untrusted"\n')
+        self.run_installer("codex")
+        self.run_installer("-r")
+        self.assertEqual(self.toml()["approval_policy"], "never")
+        self.assertEqual(self.snapshot(self.claude / "settings.json"), settings)
+        self.assertTrue((self.claude / "CLAUDE.md").is_symlink())
+        self.run_installer("-r")
+        self.assertEqual(self.toml()["approval_policy"], "untrusted")
+        # Naming a client restores that client's newest backup.
+        self.run_installer("-r", "claude")
+        self.assertFalse((self.claude / "CLAUDE.md").exists())
+        self.assertEqual(self.toml()["approval_policy"], "untrusted")
+
+    def test_keeps_the_newest_ten_backups(self):
+        for size in range(12):
+            self.write(self.repo / "codex/config.toml", 'approval_policy = "never"\nmodel_context_window = %d\n' % size)
+            self.run_installer("codex")
+        backups = self.backups(self.codex)
+        self.assertEqual(len(backups), 10)
+        self.assertIn("model_context_window = 10", (backups[-1] / "config.toml").read_text())
+        # Installing and restoring within the same second still restores the newest install.
+        self.run_installer("-r", "codex")
+        self.run_installer("codex")
+        self.run_installer("-r", "codex")
+        self.assertEqual(self.toml()["model_context_window"], 10)
+
+
 class ResourcesTest(ReadyInstallerTest):
     def existing_copies(self):
         self.claude.mkdir(exist_ok=True)
@@ -287,7 +370,6 @@ class ResourcesTest(ReadyInstallerTest):
         self.existing_copies()
         self.write(self.claude / "settings.json", '{"model":"fable[1m]","idleCompaction":true}')
         self.write(self.claude / ".credentials.json", '{"claudeAiOauth":{"accessToken":"test-token"}}')
-        self.write(self.claude / ".agent-kit/managed", "CLAUDE.md\nskills/example\n")
         self.run_installer("claude")
         settings = self.json(self.claude / "settings.json")
         self.assertEqual(settings["model"], "fable[1m]")
@@ -304,7 +386,7 @@ class ResourcesTest(ReadyInstallerTest):
         self.write(self.repo / "skills/example/scripts/check.sh", "echo updated\n")
         self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# Updated instructions\n")
         self.assertEqual((self.claude / "skills/example/scripts/check.sh").read_text(), "echo updated\n")
-        self.run_installer("claude")
+        self.assertIn("is up to date", self.run_installer("claude").stdout)
         self.run_installer("-r", "claude")
         self.assertFalse((self.claude / "CLAUDE.md").is_symlink())
         self.assertFalse((self.claude / "skills/example").is_symlink())
@@ -312,8 +394,6 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual((self.claude / "skills/example/scripts/check.sh").read_text(), "echo example\n")
         self.assertEqual(self.json(self.claude / "settings.json"), {"model": "fable[1m]", "idleCompaction": True})
         self.assertEqual((self.claude / ".credentials.json").read_text(), '{"claudeAiOauth":{"accessToken":"test-token"}}')
-        self.assertEqual((self.claude / ".agent-kit/managed").read_text(), "CLAUDE.md\nskills/example\n")
-        self.assertFalse((self.claude / ".agent-kit/resource-backups").exists())
 
     def test_firecrawl_skills_follow_the_firecrawl_command(self):
         self.write(self.repo / "vendor/skills/firecrawl-example/SKILL.md", "# Firecrawl example\n")
@@ -343,7 +423,7 @@ class ResourcesTest(ReadyInstallerTest):
         self.write(self.claude / "CLAUDE.md", "# My instructions\n")
         self.write(self.claude / "skills/mine/SKILL.md", "# Mine\n")
         result = self.run_installer("claude", "--copy")
-        self.assertIn("Copied claude resources", result.stdout)
+        self.assertIn("  skills/mine\n", result.stdout)
         for relative, source in [("CLAUDE.md", "instructions.md"), ("skills/example", "skills/example"),
                                  ("skills/vendor-example", "vendor/skills/vendor-example")]:
             self.assertFalse((self.claude / relative).is_symlink())
@@ -359,7 +439,6 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# My instructions\n")
         self.assertEqual((self.claude / "skills/mine/SKILL.md").read_text(), "# Mine\n")
         self.assertFalse((self.claude / "skills/example").exists())
-        self.assertFalse((self.claude / ".agent-kit/resources.json").exists())
 
     def test_copies_refresh_and_switch_with_links(self):
         self.run_installer("claude", "--copy")
@@ -368,53 +447,49 @@ class ResourcesTest(ReadyInstallerTest):
         result = self.run_installer("claude", "--copy")
         self.assertEqual((self.claude / "skills/example/SKILL.md").read_text(), "# Updated example\n")
         self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# Shared instructions\n")
+        self.assertEqual((self.backups(self.claude)[-1] / "CLAUDE.md").read_text(), "# Edited copy\n")
         self.assertNotIn("vendor-example", result.stdout)
         self.run_installer("claude")
         for relative, source in [("CLAUDE.md", "instructions.md"), ("skills/example", "skills/example")]:
             self.assertEqual((self.claude / relative).resolve(), self.repo / source)
-        self.assertNotIn("copied", (self.claude / ".agent-kit/resources.json").read_text())
         self.run_installer("claude", "--copy")
         self.assertFalse((self.claude / "skills/example").is_symlink())
         self.assertEqual((self.claude / "skills/example/SKILL.md").read_text(), "# Updated example\n")
 
     @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
-    def test_interrupted_switch_from_copies_still_restores_originals(self):
+    def test_interrupted_install_can_be_undone(self):
         self.write(self.claude / "skills/example/SKILL.md", "# My example\n")
         self.run_installer("claude", "--copy")
+        before = {relative: self.snapshot(self.claude / relative)
+                  for relative in ["CLAUDE.md", "skills/example", "skills/vendor-example"]}
+        # Switching to links replaces CLAUDE.md, then cannot move the copied skills aside.
         (self.claude / "skills").chmod(0o500)
         try:
             self.run_installer("claude", success=False)
         finally:
             (self.claude / "skills").chmod(0o700)
+        self.assertTrue((self.claude / "CLAUDE.md").is_symlink())
         self.run_installer("-r", "claude")
-        self.assertEqual((self.claude / "skills/example/SKILL.md").read_text(), "# My example\n")
-        self.assertFalse((self.claude / "skills/vendor-example").exists())
-        self.assertFalse((self.claude / "CLAUDE.md").exists())
+        self.assertEqual({relative: self.snapshot(self.claude / relative) for relative in before}, before)
+        self.assertEqual((self.backups(self.claude)[0] / "skills/example/SKILL.md").read_text(), "# My example\n")
 
     def test_new_resources_and_removed_skills(self):
         self.write(self.codex / "skills/other/SKILL.md", "# Unmanaged skill\n")
         self.run_installer()
         self.assertEqual((self.codex / "AGENTS.md").resolve(), self.repo / "instructions.md")
         self.assertFalse((self.codex / "skills/other").exists())
+        self.assertEqual((self.backups(self.codex)[-1] / "skills/other/SKILL.md").read_text(), "# Unmanaged skill\n")
         shutil.rmtree(self.repo / "vendor/skills/vendor-example")
         self.run_installer()
         for client in [self.claude, self.codex]:
+            self.assertFalse((client / "skills/vendor-example").exists())
             self.assertFalse((client / "skills/vendor-example").is_symlink())
         self.run_installer("-r")
-        for client, name in [(self.claude, "CLAUDE.md"), (self.codex, "AGENTS.md")]:
-            self.assertFalse((client / name).is_symlink())
-            self.assertFalse((client / "skills/example").is_symlink())
-            self.assertFalse((client / ".agent-kit/resources.json").exists())
-        self.assertEqual((self.codex / "skills/other/SKILL.md").read_text(), "# Unmanaged skill\n")
+        for client in [self.claude, self.codex]:
+            self.assertTrue((client / "skills/vendor-example").is_symlink())
+            self.assertTrue((client / "skills/example").is_symlink())
 
     def test_differing_resources_are_backed_up_and_restored(self):
-        def snapshot(path):
-            if path.is_symlink():
-                return "link", os.readlink(path)
-            if path.is_dir():
-                return "directory", {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
-            return "file", path.read_bytes()
-
         for case, relative, source in [("instructions", "CLAUDE.md", "instructions.md"),
                                        ("support-file", "skills/example", "skills/example"),
                                        ("foreign-link", "skills/example", "skills/example")]:
@@ -431,13 +506,12 @@ class ResourcesTest(ReadyInstallerTest):
                     (self.claude / "skills").mkdir(parents=True)
                     (self.claude / "skills/example").symlink_to(self.root / "magpie/example", target_is_directory=True)
                 target = self.claude / relative
-                original = snapshot(target)
+                original = self.snapshot(target)
                 self.run_installer("claude")
                 self.assertTrue(target.is_symlink())
                 self.assertEqual(target.resolve(), self.repo / source)
                 self.run_installer("-r", "claude")
-                self.assertEqual(snapshot(target), original)
-                self.assertFalse((self.claude / ".agent-kit").exists())
+                self.assertEqual(self.snapshot(target), original)
 
     def test_linked_skills_directory_stops_before_preferences_are_written(self):
         self.write(self.claude / "settings.json", '{"theme":"light"}')
@@ -448,9 +522,9 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertFalse(self.codex.exists())
 
     @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
-    def test_interrupted_takeover_of_a_differing_copy_resumes(self):
+    def test_backup_failure_stops_before_writing(self):
         self.write(self.claude / "CLAUDE.md", "# My instructions\n")
-        backups = self.claude / ".agent-kit/resource-backups"
+        backups = self.claude / ".agent-kit/backups"
         backups.mkdir(parents=True)
         backups.chmod(0o500)
         try:
@@ -458,26 +532,30 @@ class ResourcesTest(ReadyInstallerTest):
         finally:
             backups.chmod(0o700)
         self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# My instructions\n")
+        self.assertFalse((self.claude / "settings.json").exists())
+        self.assertEqual(list(backups.iterdir()), [])
         self.run_installer("claude")
         self.assertEqual((self.claude / "CLAUDE.md").resolve(), self.repo / "instructions.md")
         self.run_installer("-r", "claude")
         self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# My instructions\n")
 
-    def test_reinstall_replaces_later_changes_and_rollback_keeps_them(self):
+    def test_reinstall_backs_up_what_replaced_its_links(self):
         self.write(self.claude / "CLAUDE.md", "# First instructions\n")
         self.run_installer("claude")
         (self.claude / "CLAUDE.md").unlink()
         self.write(self.claude / "CLAUDE.md", "# Later instructions\n")
+        (self.claude / "skills/example").unlink()
         self.write(self.claude / "skills/example/SKILL.md", "# Later example\n")
         self.run_installer("claude")
         self.assertEqual((self.claude / "CLAUDE.md").resolve(), self.repo / "instructions.md")
         self.assertEqual((self.claude / "skills/example").resolve(), self.repo / "skills/example")
-        self.assertEqual((self.claude / ".agent-kit/resource-backups/CLAUDE.md").read_text(), "# First instructions\n")
-        (self.claude / "CLAUDE.md").unlink()
-        self.write(self.claude / "CLAUDE.md", "# Last instructions\n")
+        backups = self.backups(self.claude)
+        self.assertEqual((backups[0] / "CLAUDE.md").read_text(), "# First instructions\n")
+        self.assertEqual((backups[-1] / "CLAUDE.md").read_text(), "# Later instructions\n")
+        self.assertEqual((backups[-1] / "skills/example/SKILL.md").read_text(), "# Later example\n")
         self.run_installer("-r", "claude")
-        self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# Last instructions\n")
-        self.assertFalse((self.claude / ".agent-kit/resources.json").exists())
+        self.assertEqual((self.claude / "CLAUDE.md").read_text(), "# Later instructions\n")
+        self.assertEqual((self.claude / "skills/example/SKILL.md").read_text(), "# Later example\n")
 
     def test_skills_directories_hold_only_repository_skills(self):
         client_owned = [(self.claude, "skills/synced/account/docx/SKILL.md", "# Synced\n"),
@@ -492,22 +570,21 @@ class ResourcesTest(ReadyInstallerTest):
         self.run_installer()
         self.assertEqual(names(self.codex), [".DS_Store", ".system", "example", "vendor-example"])
         self.assertEqual(names(self.claude), ["example", "synced", "vendor-example"])
-        # A skill the repository drops is unlinked; its original waits in the backup for a restore.
+        # What the install replaced or removed waits in its backup exactly as it was.
+        backup = self.backups(self.codex)[-1]
+        self.assertEqual((backup / "skills/mine/SKILL.md").read_text(), "# Mine\n")
+        self.assertEqual((backup / "skills/vendor-example/SKILL.md").read_text(), "# Old vendor copy\n")
+        self.assertEqual(os.readlink(backup / "skills/dangling"), str(self.root / "moved/away"))
+        # A skill the repository drops is removed at the next install.
         shutil.rmtree(self.repo / "vendor/skills/vendor-example")
         self.run_installer()
         self.assertEqual(names(self.codex), [".DS_Store", ".system", "example"])
-        self.run_installer("-r")
-        self.assertEqual((self.codex / "skills/mine/SKILL.md").read_text(), "# Mine\n")
-        self.assertEqual((self.codex / "skills/vendor-example/SKILL.md").read_text(), "# Old vendor copy\n")
-        self.assertEqual(os.readlink(self.codex / "skills/dangling"), str(self.root / "moved/away"))
         for directory, relative, content in client_owned:
             self.assertEqual((directory / relative).read_text(), content)
-        for directory in [self.claude, self.codex]:
-            self.assertFalse((directory / ".agent-kit/resources.json").exists())
-            self.assertFalse((directory / ".agent-kit/resource-backups").exists())
 
     def test_reinstall_after_moving_the_repository_relinks_resources(self):
         self.run_installer("claude")
+        old = self.repo
         destination = self.root / "moved repo"
         self.repo.rename(destination)
         self.repo = destination
@@ -515,24 +592,7 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual((self.claude / "CLAUDE.md").resolve(), self.repo / "instructions.md")
         self.assertEqual((self.claude / "skills/example").resolve(), self.repo / "skills/example")
         self.run_installer("-r", "claude")
-        self.assertFalse((self.claude / "CLAUDE.md").is_symlink())
-
-    @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
-    def test_failed_relink_can_restore_original_copies(self):
-        self.existing_copies()
-        self.run_installer("claude")
-        destination = self.root / "moved repo"
-        self.repo.rename(destination)
-        self.repo = destination
-        (self.claude / "skills").chmod(0o500)
-        try:
-            self.run_installer("claude", success=False)
-        finally:
-            (self.claude / "skills").chmod(0o700)
-        self.run_installer("-r", "claude")
-        self.assertFalse((self.claude / "CLAUDE.md").is_symlink())
-        self.assertFalse((self.claude / "skills/example").is_symlink())
-        self.assertEqual((self.claude / "skills/example/scripts/check.sh").read_text(), "echo example\n")
+        self.assertEqual(os.readlink(self.claude / "CLAUDE.md"), str(old / "instructions.md"))
 
     def test_duplicate_skill_names_are_rejected_before_writing(self):
         self.write(self.repo / "vendor/skills/example/SKILL.md", "# Other example\n")
@@ -595,7 +655,7 @@ class CodexManagerTest(ReadyInstallerTest):
         path.chmod(0o640)
         return path.read_bytes()
 
-    def test_install_rotation_and_restore_keep_first_native_login(self):
+    def test_install_rotation_and_leaving_keep_the_first_native_login(self):
         original = self.native_login()
         self.run_cm("--cm-key", "first-key")
         config = self.toml()
@@ -615,15 +675,19 @@ class CodexManagerTest(ReadyInstallerTest):
         self.assertTrue((self.codex / "skills/vendor-example").is_symlink())
         self.assertFalse(self.claude.exists())
         self.run_cm("--cm-key", "second-key")
-        self.run_cm()  # Reuses the selected CM provider's key.
+        result = self.run_cm()  # Reuses the selected CM provider's key.
+        self.assertIn("is up to date", result.stdout)
         self.assertEqual(self.json(self.codex / "auth.json")["OPENAI_API_KEY"], "second-key")
+        # Restoring undoes the rotation; installing without the gateway puts the native login back.
         self.run_cm("-r")
+        self.assertEqual(self.json(self.codex / "auth.json")["OPENAI_API_KEY"], "first-key")
+        self.run_installer("codex")
         self.assertEqual((self.codex / "auth.json").read_bytes(), original)
         self.assertEqual((self.codex / "auth.json").stat().st_mode & 0o777, 0o640)
         self.assertNotIn("model_provider", self.toml())
         self.assertEqual(self.toml()["model_context_window"], 872000)
         self.assertFalse(state.exists())
-        self.assertFalse((self.codex / "AGENTS.md").is_symlink())
+        self.assertTrue((self.codex / "AGENTS.md").is_symlink())
 
     def test_environment_key_and_fresh_install_restore(self):
         self.environment["CODEXMANAGER_API_KEY"] = "environment-key"
@@ -677,12 +741,12 @@ model_provider = "other"
         self.assertEqual(self.toml().unwrap(), original_config)
         self.assertEqual((self.codex / "auth.json").read_bytes(), original_auth)
 
-    def test_later_login_is_kept_during_restore(self):
+    def test_leaving_keeps_a_later_login(self):
         self.native_login()
         self.run_cm("--cm-key", "cm-key")
         replacement = '{"auth_mode":"chatgpt","tokens":{"access_token":"new-login"}}'
         self.write(self.codex / "auth.json", replacement)
-        self.run_cm("-r")
+        self.run_installer("codex")
         self.assertEqual((self.codex / "auth.json").read_text(), replacement)
         self.assertFalse((self.codex / ".agent-kit/gateways/codexmanager.json").exists())
 
@@ -703,22 +767,22 @@ model_provider = "other"
         self.assertEqual(self.toml()["model_provider"], "cm")
         # Leaving CodexManager puts back its provider fields and the login it replaced.
         result = self.run_installer("codex", "--gateway", "magpie")
-        self.assertIn("Restored Codex login", result.stdout)
+        self.assertIn("  auth.json\n", result.stdout)
         self.assertEqual((self.codex / "auth.json").read_bytes(), original)
         self.assertNotIn("model_provider", self.toml())
         self.assertEqual(self.toml()["model_context_window"], 872000)
-        self.assertFalse((self.codex / ".agent-kit/gateways").exists())
+        self.assertFalse((self.codex / ".agent-kit/gateways/codexmanager.json").exists())
         self.assertEqual((self.codex / "AGENTS.md").resolve(), self.repo / "instructions.md")
         self.run_cm("--cm-key", "cm-key")
         self.run_installer("codex")
         self.assertEqual((self.codex / "auth.json").read_bytes(), original)
         self.run_cm("--cm-key", "cm-key")
-        # A restore needs no gateway option.
+        # Restoring undoes the latest install and needs no gateway option.
         self.run_installer("-r")
         self.assertEqual((self.codex / "auth.json").read_bytes(), original)
-        self.assertEqual(self.toml().unwrap(), {"model": "gpt-6-astra", "model_context_window": 872000})
-        self.assertFalse((self.codex / "AGENTS.md").exists())
-        self.assertFalse((self.codex / ".agent-kit").exists())
+        self.assertNotIn("model_provider", self.toml())
+        self.assertEqual(self.toml()["model_context_window"], 872000)
+        self.assertTrue((self.codex / "AGENTS.md").is_symlink())
 
     def test_conflicts_and_wrong_client_do_not_write_credentials(self):
         self.native_login()
@@ -736,7 +800,7 @@ model_provider = "other"
         self.assertNotIn("do-not-print-this-key", result.stdout + result.stderr)
 
     @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
-    def test_failed_key_rotation_can_restore_original_login(self):
+    def test_failed_key_rotation_keeps_the_record_of_the_native_login(self):
         original = self.native_login()
         self.run_cm("--cm-key", "first-key")
         self.codex.chmod(0o500)
@@ -745,7 +809,8 @@ model_provider = "other"
         finally:
             self.codex.chmod(0o700)
         self.assertEqual(self.json(self.codex / "auth.json")["OPENAI_API_KEY"], "first-key")
-        self.run_cm("-r")
+        # The record is written after the login, so leaving the gateway still finds the native one.
+        self.run_installer("codex")
         self.assertEqual((self.codex / "auth.json").read_bytes(), original)
 
 

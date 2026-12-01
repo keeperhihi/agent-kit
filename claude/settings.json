@@ -1,7 +1,9 @@
 {
   "env": {
-    "DISABLE_ERROR_REPORTING": "1"
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_RETRY_WATCHDOG": "1"
   },
+  "autoContinueAtUsageLimit": false,
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
   "tui": "fullscreen",
@@ -9,6 +11,7 @@
   "idleCompaction": false,
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true,
+  "crossSessionInbound": "refuse",
   "permissions": {
     "defaultMode": "bypassPermissions"
   },

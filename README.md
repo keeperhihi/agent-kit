@@ -24,13 +24,14 @@
 装完之后：
 
 - `CLAUDE.md`、`AGENTS.md` 和各个 skill 都链接到仓库，改仓库里的文件立即生效，增删 skill 后再运行一次安装。
-  用 `--copy` 时是复制进去的：重装会用仓库内容覆盖它们，回滚会删掉它们，在上面做的修改都不会保留。
+  用 `--copy` 时是复制进去的：重装会用仓库内容覆盖它们，在上面做的修改留在那次安装的备份里。
 - 客户端的 `skills` 目录里只留仓库的 skill。客户端自带的不动，也就是以点开头的条目（如 Codex 的 `.system`）
   和 Claude Code 的 `synced`。
 - firecrawl 的 3 个 skill 只在装了 `firecrawl` 命令时安装。没装时安装器会给出安装命令，装好后再运行一次即可。
 - `settings.json`、`config.toml` 只写入仓库里指定的字段，模型、MCP 等其他设置和登录都不动。
-- 第一次安装时，被替换掉的文件和 skill 原样备份到 `<客户端目录>/.agent-kit/`，回滚时放回。
-  之后再出现在这些位置上的东西，重装时会被直接替换，不再备份。
+- 每次安装只改和仓库不一致的地方。改之前，把要改的文件、链接和 skill 原样存进
+  `<客户端目录>/.agent-kit/backups/<时间>/`，每个客户端保留最近 10 份，装完列出改了哪些路径。
+  没有要改的就什么都不写，也不新增备份。
 
 客户端目录默认是 `~/.claude` 和 `~/.codex`，设置了 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 时以它们为准。
 
@@ -61,15 +62,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Restore
 
 换一种方式就直接用新的方式重装，上一个网关写的配置会自动撤掉，CodexManager 替换过的登录也会换回来。
 
-## 回滚
+## 撤销
 
 ```sh
 ./install.sh -r
 ```
 
-回到第一次安装之前的样子：撤掉链接或复制进去的文件，放回备份，偏好字段恢复原值，
-之后被你或客户端改过的字段不动；用过的网关写的配置和登录也一并换回。用 `--copy` 装完又删掉了仓库的话，
-重新克隆一份再回滚。
+撤销最近一次安装：把那次的备份换回去，只动那次安装涉及的客户端。换下来的东西存成新的一份备份顶替它，
+所以再运行一次就又换回来。换回的是整个文件，装完之后你或客户端在这些文件里改过的内容，留在换下来的那份备份里。
+
+更早的备份按客户端目录的结构存放，链接和权限保持原样，可以直接 `diff` 或拷出需要的文件；备份里的 `absent`
+列出当时还不存在的路径。用 `--copy` 装完又删掉了仓库的话，重新克隆一份再撤销。
 
 ## 状态栏
 
@@ -98,7 +101,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Port 7897
 ## 开发
 
 - 安装逻辑都在 `preferences.py`。网关适配放在 `gateways/<名称>/`，包括 `gateway.json` 和可选的 `adapter.py`；
-  `adapter.py` 用 `prepare` 规划安装时要写的字段和文件，用 `release` 规划撤销，再由 `apply` 执行。
+  `adapter.py` 用 `prepare` 规划用这个网关安装时要写的字段和文件，用 `release` 规划不再用它时要放回的文件，
+  写入由安装器统一完成，写之前先备份。
 - `install.sh` 保持 Bash 3.2 兼容。`update.sh` 用 POSIX sh，因为它要在同一个 shell 里加载官方 Codex 安装器。
   `install.ps1`、`update.ps1` 保持 ASCII 和 Windows PowerShell 5.1 兼容。
 - `.gitignore` 是白名单，新增顶层文件要放行。
@@ -113,4 +117,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Port 7897
   ```
 
   Windows 上对应 `tests/install.ps1` 和 `tests/update.ps1`。
-- 真实配置目录的安装和回滚，只在用户要求时执行。
+- 真实配置目录的安装和撤销，只在用户要求时执行。

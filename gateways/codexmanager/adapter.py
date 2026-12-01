@@ -1,13 +1,12 @@
-"""CodexManager's provider settings and reversible API-key login."""
+"""CodexManager's provider settings and API-key login."""
 
-import copy
 import json
 import os
 from pathlib import Path
 import stat
 
 
-STATE = Path(".agent-kit/gateways/codexmanager.json")
+STATE = ".agent-kit/gateways/codexmanager.json"
 
 
 def add_arguments(parser):
@@ -23,7 +22,7 @@ def read_record(state_path, read_document):
 
 
 def prepare(args, clients, directories, read_document):
-    """Plan the provider fields and the API-key login for an install with CodexManager."""
+    """Plan the provider fields, the API-key login and the record of the login it replaces."""
     if "codex" not in clients:
         raise ValueError("CodexManager requires the codex client")
     directory = directories["codex"]
@@ -53,14 +52,7 @@ def prepare(args, clients, directories, read_document):
             "text": auth_path.read_bytes().decode("utf-8") if auth_path.exists() else None,
             "mode": stat.S_IMODE(auth_path.stat().st_mode) if auth_path.exists() else 0o600,
         }}
-    else:
-        record = copy.deepcopy(record)
-    previous = record.get("applied")
-    if previous is not None and previous != applied:
-        candidates = record.setdefault("previous", [])
-        if previous not in candidates:
-            candidates.append(previous)
-    record["applied"] = applied
+    record = dict(record, applied=applied)
 
     fields = {
         ("model_provider",): template["model_provider"],
@@ -73,39 +65,19 @@ def prepare(args, clients, directories, read_document):
         removed += [("profiles", profile, name) for name in
                     ["model_catalog_json", "openai_base_url", "cli_auth_credentials_store"]]
     overrides = {"codex": {"config.toml": {"set": fields, "remove": removed}}}
-    return overrides, (state_path, auth_path, record, current, False)
+    files = {"codex": {
+        "auth.json": ("text", json.dumps(applied, indent=2) + "\n", None),
+        STATE: ("text", json.dumps(record, indent=2) + "\n", None),
+    }}
+    return overrides, files
 
 
 def release(directory, read_document):
-    """Plan putting back the login CodexManager replaced, for a restore or another installation mode."""
-    state_path = directory / STATE
-    return state_path, directory / "auth.json", read_record(state_path, read_document), \
-        read_document(directory / "auth.json", "json"), True
-
-
-def apply(prepared, atomic_write):
-    state_path, auth_path, record, current, restore = prepared
-    if restore:
-        if current in [record["applied"], *record.get("previous", [])]:
-            original = record["original"]
-            if original["text"] is None:
-                auth_path.unlink(missing_ok=True)
-            else:
-                atomic_write(auth_path, original["text"])
-                auth_path.chmod(original["mode"])
-            print("Restored Codex login")
-        else:
-            print("Kept the current Codex login")
-        state_path.unlink()
-        for parent in [state_path.parent, state_path.parent.parent]:
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-        return
-
-    # Preserve the first login before replacing auth.json. Keep prior applied
-    # keys until the new write succeeds so a failed rotation can be rolled back.
-    atomic_write(state_path, json.dumps(record, indent=2) + "\n")
-    atomic_write(auth_path, json.dumps(record["applied"], indent=2) + "\n")
-    record.pop("previous", None)
-    atomic_write(state_path, json.dumps(record, indent=2) + "\n")
-    print("Configured CodexManager credentials")
+    """Plan putting back the login CodexManager replaced, when installing without it.
+    A login made since then stays."""
+    record = read_record(directory / STATE, read_document)
+    files = {STATE: ("absent",)}
+    if read_document(directory / "auth.json", "json") == record["applied"]:
+        original = record["original"]
+        files["auth.json"] = ("absent",) if original["text"] is None else ("text", original["text"], original["mode"])
+    return files
