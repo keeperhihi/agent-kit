@@ -1,6 +1,6 @@
 # Agent-Kit
 
-我的 Claude Code 和 Codex 配置：全局指令、skills 和客户端偏好，一条命令装到本机。
+我的 Claude Code、Codex 和 Antigravity CLI（agy）配置：全局指令、skills 和客户端偏好，一条命令装到本机。
 
 | 内容 | 位置 |
 | --- | --- |
@@ -8,6 +8,7 @@
 | skills | `skills/`；第三方的放在 `vendor/skills/` |
 | CC 偏好 | `claude/` |
 | Codex 偏好 | `codex` |
+| agy 偏好 | `agy/` |
 | 网关适配 | `gateways/` |
 | CC、Codex 安装和更新 | `update.sh`、`update.ps1` |
 
@@ -16,7 +17,7 @@
 需要 Python 3.9 或以上。第一次运行会在仓库里建 `.venv` 并下载依赖。
 
 ```sh
-./install.sh            # Claude Code 和 Codex 都装
+./install.sh            # Claude Code、Codex 和 agy 都装
 ./install.sh codex      # 只装其中一个
 ./install.sh --copy     # 复制文件而不是链接，装完可以删掉仓库
 ```
@@ -25,6 +26,8 @@
 
 - `CLAUDE.md`、`AGENTS.md` 和各个 skill 都链接到仓库，改仓库里的文件立即生效，增删 skill 后再运行一次安装。
   用 `--copy` 时是复制进去的：重装会用仓库内容覆盖它们，在上面做的修改留在那次安装的备份里。
+- agy 的全局指令装在 `~/.gemini/AGENTS.md`，skill 装在 `~/.gemini/config/skills/`，agy 的命令行、App 和 IDE
+  都从这两处读。
 - 客户端的 `skills` 目录里只留仓库的 skill。客户端自带的不动，也就是以点开头的条目（如 Codex 的 `.system`）
   和 Claude Code 的 `synced`。
 - firecrawl 的 3 个 skill 只在装了 `firecrawl` 命令时安装。没装时安装器会给出安装命令，装好后再运行一次即可。
@@ -33,7 +36,8 @@
   `<客户端目录>/.agent-kit/backups/<时间>/`，每个客户端保留最近 10 份，装完列出改了哪些路径。
   没有要改的就什么都不写，也不新增备份。
 
-客户端目录默认是 `~/.claude` 和 `~/.codex`，设置了 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 时以它们为准。
+客户端目录默认是 `~/.claude`、`~/.codex` 和 `~/.gemini`。设置了 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 时，
+前两个以它们为准；agy 的目录不能改。
 
 ### Windows
 
@@ -98,6 +102,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Port 7897
 被官方安装器的超时打断。`--port` 必须指定：所有请求都走 `http://127.0.0.1:端口` 的代理，
 环境变量和系统里的代理设置都不生效。macOS/Linux 需要 curl 7.71 或以上。
 
+agy 用它自带的 `agy update` 更新。
+
 ## 开发
 
 - 安装逻辑都在 `preferences.py`。网关适配放在 `gateways/<名称>/`，包括 `gateway.json` 和可选的 `adapter.py`；
@@ -109,7 +115,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Port 7897
 - skill 的调用策略同时写在 `SKILL.md` 和 `agents/openai.yaml` 里。
 - 更新 `vendor/skills/firecrawl` 时保留固定的 CLI 版本和 `--skip-skills`；版本变了，同步 `preferences.py`
   里的 `FIRECRAWL_SETUP`。
-- 测试都在临时目录里运行，不碰真实配置。安装测试会从 PyPI 下载一次 tomlkit 的 wheel，更新测试不联网：
+- 测试都在临时目录里运行，不碰真实配置。agy 的目录只由 `HOME` 决定，所以安装测试也把 `HOME` 换成临时目录。
+  安装测试会从 PyPI 下载一次 tomlkit 的 wheel，更新测试不联网：
 
   ```sh
   bash tests/install.sh

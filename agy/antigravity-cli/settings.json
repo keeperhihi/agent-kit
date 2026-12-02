@@ -1,0 +1,8 @@
+{
+  "agentMode": "accept-edits",
+  "toolPermission": "always-proceed",
+  "allowNonWorkspaceAccess": true,
+  "colorScheme": "dark",
+  "altScreenMode": "always",
+  "notifications": true
+}

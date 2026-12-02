@@ -25,15 +25,18 @@ REPO = Path(__file__).resolve().parent
 FILES = {
     "claude": ("settings.json", "plugins/claude-hud/config.json"),
     "codex": ("config.toml",),
+    "agy": ("antigravity-cli/settings.json",),
 }
 STATE = ".agent-kit/preferences.json"
 BACKUPS = Path(".agent-kit/backups")
 KEEP_BACKUPS = 10
 BACKUP_NAME = re.compile(r"\d{8}-\d{6}(\.\d+)?")
-INSTRUCTIONS = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
+# agy's CLI, app and IDE all read ~/.gemini/AGENTS.md and ~/.gemini/config/skills.
+INSTRUCTIONS = {"claude": "CLAUDE.md", "codex": "AGENTS.md", "agy": "AGENTS.md"}
+SKILLS = {"claude": "skills", "codex": "skills", "agy": "config/skills"}
 # Entries a client maintains in its own skills directory, besides hidden ones such as Codex's
 # bundled .system: Claude Code keeps the skills synced from the account in skills/synced.
-CLIENT_SKILLS = {"claude": {"synced"}, "codex": set()}
+CLIENT_SKILLS = {"claude": {"synced"}, "codex": set(), "agy": set()}
 # Firecrawl's skills drive its CLI, so they are linked only where the firecrawl command exists.
 FIRECRAWL_SETUP = "npx -y firecrawl-cli@1.19.27 init -y --browser --skip-skills"
 MISSING = object()
@@ -259,11 +262,11 @@ def plan_resources(client, directory, skills, copied):
         raise ValueError("missing instructions: " + str(instructions))
     kind = "copy" if copied else "link"
     changes = {INSTRUCTIONS[client]: (kind, instructions)}
-    changes.update({"skills/" + name: (kind, path) for name, path in skills.items()})
-    folder = directory / "skills"
+    changes.update({SKILLS[client] + "/" + name: (kind, path) for name, path in skills.items()})
+    folder = directory / SKILLS[client]
     if folder.is_dir() and not folder.is_symlink():
         for entry in sorted(folder.iterdir()):
-            relative = "skills/" + entry.name
+            relative = SKILLS[client] + "/" + entry.name
             if not entry.name.startswith(".") and entry.name not in CLIENT_SKILLS[client] \
                     and relative not in changes:
                 changes[relative] = ABSENT
@@ -348,9 +351,9 @@ def commit_backup(directory, relatives, name):
     return backup
 
 
-def backup_contents(backup):
-    """The paths a backup holds and the ones it lists as absent. Each skill is one entry;
-    elsewhere every file or link is."""
+def backup_contents(backup, skills):
+    """The paths a backup holds and the ones it lists as absent. Each skill in the client's
+    skills directory is one entry; elsewhere every file or link is."""
     entries = []
 
     def visit(folder, prefix):
@@ -358,7 +361,7 @@ def backup_contents(backup):
             relative = prefix + path.name
             if relative == "absent":
                 continue
-            if prefix == "skills/" or path.is_symlink() or not path.is_dir():
+            if prefix == skills + "/" or path.is_symlink() or not path.is_dir():
                 entries.append(relative)
             else:
                 visit(path, relative + "/")
@@ -436,15 +439,16 @@ def restore(clients, directories, name):
     newest = max((items[-1] for items in backups.values() if items), key=backup_key, default=None)
     if newest is None:
         raise ValueError("no backup to restore")
-    restoring = {directories[client]: items[-1] for client, items in backups.items()
+    restoring = {client: items[-1] for client, items in backups.items()
                  if items[-1:] and items[-1].name == newest.name}
     plans = {}
-    for directory, backup in restoring.items():
-        entries, absent = backup_contents(backup)
-        plans[directory] = {relative: ABSENT for relative in absent}
-        plans[directory].update({relative: ("backup", backup / relative) for relative in entries})
+    for client, backup in restoring.items():
+        entries, absent = backup_contents(backup, SKILLS[client])
+        plan = plans[directories[client]] = {relative: ABSENT for relative in absent}
+        plan.update({relative: ("backup", backup / relative) for relative in entries})
     done = apply(plans, name)
-    for directory, backup in restoring.items():
+    for client, backup in restoring.items():
+        directory = directories[client]
         shutil.rmtree(backup)
         print("Restored " + str(directory) + " from backup " + backup.name)
         if directory in done:
@@ -473,7 +477,7 @@ def main():
                            help="also apply this gateway's settings")
     selected, _ = selection.parse_known_args()
     parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
-    parser.add_argument("clients", nargs="*", metavar="{claude,codex}")
+    parser.add_argument("clients", nargs="*", metavar="{claude,codex,agy}")
     parser.add_argument("-r", "--restore", action="store_true",
                         help="undo the latest install; restore again to redo it")
     parser.add_argument("--copy", action="store_true",
@@ -486,11 +490,13 @@ def main():
         # Unknown gateway options may carry credentials; do not echo values.
         parser.error("unrecognized arguments; see --help for this gateway")
     if any(client not in FILES for client in args.clients):
-        parser.error("clients must be claude or codex")
+        parser.error("clients must be claude, codex or agy")
     clients = list(dict.fromkeys(args.clients or FILES))
     directories = {
         "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve(),
         "codex": Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve(),
+        # agy has no variable that moves its directory.
+        "agy": (Path.home() / ".gemini").resolve(),
     }
     name = next_backup_name(directories.values())
     if args.restore:

@@ -24,13 +24,16 @@ class InstallerTest(unittest.TestCase):
         shutil.copytree(SOURCE / "gateways", self.repo / "gateways")
         self.claude = self.root / "claude home"
         self.codex = self.root / "codex home"
+        # agy's directory follows HOME alone.
+        self.agy = self.root / "home/.gemini"
         self.environment = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.claude),
-                                CODEX_HOME=str(self.codex) + "/",
+                                CODEX_HOME=str(self.codex) + "/", HOME=str(self.agy.parent),
                                 PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
         self.environment.pop("CODEXMANAGER_API_KEY", None)
         self.write(self.repo / "claude/settings.json", '{"theme":"dark","idleCompaction":false,"env":{"DISABLE_TELEMETRY":"1"},"permissions":{"defaultMode":"bypassPermissions"}}')
         self.write(self.repo / "claude/plugins/claude-hud/config.json", '{"display":{"showModel":true}}')
         self.write(self.repo / "codex/config.toml", 'approval_policy = "never"\n[tui]\nstatus_line = ["model"]\n[desktop]\nappearanceTheme = "light"\n')
+        self.write(self.repo / "agy/antigravity-cli/settings.json", '{"toolPermission":"always-proceed","colorScheme":"dark"}')
         self.write(self.repo / "instructions.md", "# Shared instructions\n")
         self.write(self.repo / "skills/example/SKILL.md", "# Example\n")
         self.write(self.repo / "skills/example/scripts/check.sh", "echo example\n")
@@ -143,7 +146,7 @@ trust_level = "trusted"
         self.assertIn("# personal preference", (self.codex / "config.toml").read_text())
         before = (self.codex / "config.toml").read_bytes()
         result = self.run_installer()
-        self.assertEqual(result.stdout.count("is up to date"), 2)
+        self.assertEqual(result.stdout.count("is up to date"), 3)
         self.assertEqual((self.codex / "config.toml").read_bytes(), before)
         # Magpie changes its route while the personal preference installer is in use.
         text = (self.codex / "config.toml").read_text().replace('codex/gpt-6-astra', 'deepseek/deepseek-flash')
@@ -245,6 +248,7 @@ trust_level = "trusted"
         self.assertNotIn("test-secret", result.stderr)
         self.assertEqual((self.claude / "settings.json").read_bytes(), before)
         self.assertFalse((self.claude / ".agent-kit").exists())
+        self.assertFalse(self.agy.exists())
 
     def test_existing_parent_type_is_not_discarded(self):
         self.write(self.claude / "settings.json", '{"env":"keep-this"}')
@@ -252,6 +256,7 @@ trust_level = "trusted"
         self.run_installer(success=False)
         self.assertEqual((self.claude / "settings.json").read_bytes(), before)
         self.assertFalse(self.codex.exists())
+        self.assertFalse(self.agy.exists())
 
     def test_dangling_instruction_link_is_backed_up_and_restored(self):
         self.existing()
@@ -265,6 +270,7 @@ trust_level = "trusted"
     def test_selected_client_and_removed_options(self):
         self.run_installer("codex")
         self.assertFalse(self.claude.exists())
+        self.assertFalse(self.agy.exists())
         for args in [("--cm-key", "unused"), ("--with-vendor",), ("unknown",)]:
             self.run_installer(*args, success=False)
 
@@ -316,9 +322,13 @@ class BackupTest(ReadyInstallerTest):
         # A fresh client lists everything the install created as absent.
         self.assertEqual(sorted((self.backups(self.codex)[-1] / "absent").read_text().splitlines()), [
             ".agent-kit/preferences.json", "AGENTS.md", "config.toml", "skills/example", "skills/vendor-example"])
+        self.assertEqual(sorted((self.backups(self.agy)[-1] / "absent").read_text().splitlines()), [
+            ".agent-kit/preferences.json", "AGENTS.md", "antigravity-cli/settings.json",
+            "config/skills/example", "config/skills/vendor-example"])
         result = self.run_installer()
-        self.assertEqual(result.stdout.count("is up to date"), 2)
-        self.assertEqual([len(self.backups(directory)) for directory in [self.claude, self.codex]], [1, 1])
+        self.assertEqual(result.stdout.count("is up to date"), 3)
+        self.assertEqual([len(self.backups(directory)) for directory in [self.claude, self.codex, self.agy]],
+                         [1, 1, 1])
         # Changing one preference backs up just that file and its record.
         self.write(self.repo / "claude/settings.json", '{"theme":"light"}')
         result = self.run_installer()
@@ -520,6 +530,7 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual((self.claude / "settings.json").read_text(), '{"theme":"light"}')
         self.assertFalse((self.claude / ".agent-kit").exists())
         self.assertFalse(self.codex.exists())
+        self.assertFalse(self.agy.exists())
 
     @unittest.skipIf(os.geteuid() == 0, "requires ordinary user filesystem permissions")
     def test_backup_failure_stops_before_writing(self):
@@ -599,14 +610,16 @@ class ResourcesTest(ReadyInstallerTest):
         self.run_installer(success=False)
         self.assertFalse(self.claude.exists())
         self.assertFalse(self.codex.exists())
+        self.assertFalse(self.agy.exists())
 
     def test_unsupported_gateway_is_rejected_before_writing(self):
         self.run_installer("--gateway", "ccswitch", success=False)
         self.assertFalse(self.claude.exists())
         self.assertFalse(self.codex.exists())
+        self.assertFalse(self.agy.exists())
 
     def test_default_install_updates_real_preferences_and_preserves_native_logins(self):
-        for client in ["claude", "codex"]:
+        for client in ["claude", "codex", "agy"]:
             shutil.rmtree(self.repo / client)
             shutil.copytree(SOURCE / client, self.repo / client)
         self.existing_copies()
@@ -615,9 +628,12 @@ class ResourcesTest(ReadyInstallerTest):
         self.write(self.claude / "plugins/claude-hud/config.json", '{}')
         self.write(self.codex / "config.toml", 'model_provider = "openai"\nmodel_context_window = 1000000\n'
                    'cli_auth_credentials_store = "file"\napproval_policy = "on-request"\n')
+        self.write(self.agy / "antigravity-cli/settings.json", '{"model":"Gemini 4 Carbon (High)",'
+                   '"trustedWorkspaces":["/work"],"toolPermission":"request-review"}')
         logins = {
             self.claude / ".credentials.json": '{"claudeAiOauth":{"accessToken":"claude-login"}}',
             self.codex / "auth.json": '{"auth_mode":"chatgpt","tokens":{"access_token":"codex-login"}}',
+            self.agy / "antigravity-cli/antigravity-oauth-token": '{"token":"agy-login"}',
         }
         for path, text in logins.items():
             self.write(path, text)
@@ -636,11 +652,45 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual(self.toml()["model_provider"], "openai")
         self.assertEqual(self.toml()["model_context_window"], 1000000)
         self.assertEqual(self.toml()["cli_auth_credentials_store"], "file")
+        self.assertEqual(self.json(self.agy / "antigravity-cli/settings.json"), {
+            "model": "Gemini 4 Carbon (High)", "trustedWorkspaces": ["/work"],
+            **self.json(self.repo / "agy/antigravity-cli/settings.json")})
         for path, text in logins.items():
             self.assertEqual(path.read_bytes(), text.encode())
-        for client, name in [(self.claude, "CLAUDE.md"), (self.codex, "AGENTS.md")]:
-            self.assertTrue((client / name).is_symlink())
-            self.assertTrue((client / "skills/example").is_symlink())
+        for name, skill in [(self.claude / "CLAUDE.md", self.claude / "skills/example"),
+                            (self.codex / "AGENTS.md", self.codex / "skills/example"),
+                            (self.agy / "AGENTS.md", self.agy / "config/skills/example")]:
+            self.assertTrue(name.is_symlink())
+            self.assertTrue(skill.is_symlink())
+
+
+class AgyTest(ReadyInstallerTest):
+    def test_install_and_restore_follow_agy_layout(self):
+        self.write(self.agy / "antigravity-cli/settings.json", '{"model":"Gemini 4 Carbon (High)","colorScheme":"light"}')
+        self.write(self.agy / "antigravity-cli/antigravity-oauth-token", "agy-login")
+        self.write(self.agy / "config/skills/mine/SKILL.md", "# Mine\n")
+        self.write(self.agy / "config/skills/mine/scripts/run.sh", "echo mine\n")
+        (self.agy / "config/skills/mine").chmod(0o750)
+        settings = (self.agy / "antigravity-cli/settings.json").read_bytes()
+        mine = self.snapshot(self.agy / "config/skills/mine")
+        result = self.run_installer("agy")
+        self.assertFalse(self.claude.exists())
+        self.assertFalse(self.codex.exists())
+        self.assertIn("  config/skills/mine\n", result.stdout)
+        self.assertEqual((self.agy / "AGENTS.md").resolve(), self.repo / "instructions.md")
+        self.assertEqual(sorted(path.name for path in (self.agy / "config/skills").iterdir()),
+                         ["example", "vendor-example"])
+        self.assertEqual((self.agy / "config/skills/example").resolve(), self.repo / "skills/example")
+        self.assertEqual(self.json(self.agy / "antigravity-cli/settings.json"), {
+            "model": "Gemini 4 Carbon (High)", "colorScheme": "dark", "toolPermission": "always-proceed"})
+        self.assertEqual((self.agy / "antigravity-cli/antigravity-oauth-token").read_text(), "agy-login")
+        # The skill the install removed comes back whole, its directory as it was.
+        self.run_installer("-r")
+        self.assertEqual((self.agy / "antigravity-cli/settings.json").read_bytes(), settings)
+        self.assertFalse((self.agy / "AGENTS.md").exists())
+        self.assertEqual(sorted(path.name for path in (self.agy / "config/skills").iterdir()), ["mine"])
+        self.assertEqual(self.snapshot(self.agy / "config/skills/mine"), mine)
+        self.assertEqual((self.agy / "config/skills/mine").stat().st_mode & 0o777, 0o750)
 
 
 class CodexManagerTest(ReadyInstallerTest):
@@ -874,6 +924,7 @@ class BootstrapTest(InstallerTest):
         self.assertEqual((self.codex / "config.toml").read_bytes(), original)
         self.assertFalse((self.codex / ".agent-kit").exists())
         self.assertFalse(self.claude.exists())
+        self.assertFalse(self.agy.exists())
 
     def test_changed_requirement_must_be_satisfied_before_applying(self):
         self.run_installer("codex")
