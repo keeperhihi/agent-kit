@@ -35,6 +35,13 @@
       "label": ""
     },
     {
+      "id": "context",
+      "label": "Context",
+      "color": "green",
+      "compact": true,
+      "textColor": "white"
+    },
+    {
       "id": "tasks"
     },
     {
@@ -42,13 +49,6 @@
     },
     {
       "id": "lineBreak"
-    },
-    {
-      "id": "context",
-      "label": "Context",
-      "color": "green",
-      "compact": true,
-      "textColor": "white"
     },
     {
       "id": "fiveHourBar",
