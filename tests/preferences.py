@@ -630,6 +630,7 @@ class ResourcesTest(ReadyInstallerTest):
                    'cli_auth_credentials_store = "file"\napproval_policy = "on-request"\n')
         self.write(self.agy / "antigravity-cli/settings.json", '{"model":"Gemini 4 Carbon (High)",'
                    '"trustedWorkspaces":["/work"],"toolPermission":"request-review"}')
+        self.write(self.agy / "agy-powerline/statusline.config.json", '{"theme":"dark-nord","layout":"pills"}')
         logins = {
             self.claude / ".credentials.json": '{"claudeAiOauth":{"accessToken":"claude-login"}}',
             self.codex / "auth.json": '{"auth_mode":"chatgpt","tokens":{"access_token":"codex-login"}}',
@@ -655,6 +656,8 @@ class ResourcesTest(ReadyInstallerTest):
         self.assertEqual(self.json(self.agy / "antigravity-cli/settings.json"), {
             "model": "Gemini 4 Carbon (High)", "trustedWorkspaces": ["/work"],
             **self.json(self.repo / "agy/antigravity-cli/settings.json")})
+        self.assertEqual(self.json(self.agy / "agy-powerline/statusline.config.json"), {
+            "theme": "dark-nord", **self.json(self.repo / "agy/agy-powerline/statusline.config.json")})
         for path, text in logins.items():
             self.assertEqual(path.read_bytes(), text.encode())
         for name, skill in [(self.claude / "CLAUDE.md", self.claude / "skills/example"),

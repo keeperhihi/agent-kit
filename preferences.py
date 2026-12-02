@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parent
 FILES = {
     "claude": ("settings.json", "plugins/claude-hud/config.json"),
     "codex": ("config.toml",),
-    "agy": ("antigravity-cli/settings.json",),
+    "agy": ("antigravity-cli/settings.json", "agy-powerline/statusline.config.json"),
 }
 STATE = ".agent-kit/preferences.json"
 BACKUPS = Path(".agent-kit/backups")

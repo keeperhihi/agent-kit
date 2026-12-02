@@ -87,6 +87,18 @@ claude plugin marketplace add jarrodwatts/claude-hud
 claude plugin install claude-hud@claude-hud
 ```
 
+agy 的状态栏用 [agy-powerline](https://github.com/wassim-azi/agy-powerline)，样式写在
+`agy/agy-powerline/statusline.config.json`，调成了接近 claude-hud 的样子。它本身每台机器装一次，需要 Node.js 20
+或以上：
+
+```sh
+AGY_POWERLINE_HOME="$HOME/.gemini/agy-powerline" npx -y agy-powerline init --yes
+```
+
+- 它把 `statusLine` 写进 agy 的 `settings.json`，命令里是当时 node 的绝对路径，换了 node 版本要重新运行一次。
+- 升级、打开它的编辑器等其他命令也要带上同样的 `AGY_POWERLINE_HOME`，不然它会在 `~/.agy-powerline` 另装一份。
+- 进度条靠它没写进文档的 `compact` 选项缩成 12 格，哪天新版本不认了，会变回 25 格。
+
 ## 安装或更新 Claude Code、Codex 本身
 
 ```sh

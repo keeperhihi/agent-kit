@@ -1,0 +1,85 @@
+{
+  "$schema": "https://agy-powerline.com/schema/v1.json",
+  "layout": "lines",
+  "emojis": false,
+  "meterStyle": "blocks",
+  "pacing": false,
+  "quotaMode": "used",
+  "widgets": [
+    {
+      "id": "model",
+      "short": true,
+      "label": "",
+      "color": "blue"
+    },
+    {
+      "id": "plan",
+      "label": "",
+      "color": "blue"
+    },
+    {
+      "id": "mode",
+      "color": "orange"
+    },
+    {
+      "id": "project",
+      "label": "",
+      "color": "yellow"
+    },
+    {
+      "id": "git",
+      "color": "magenta"
+    },
+    {
+      "id": "agentState",
+      "label": ""
+    },
+    {
+      "id": "tasks"
+    },
+    {
+      "id": "title"
+    },
+    {
+      "id": "lineBreak"
+    },
+    {
+      "id": "context",
+      "label": "Context",
+      "color": "green",
+      "compact": true,
+      "textColor": "white"
+    },
+    {
+      "id": "fiveHourBar",
+      "label": "Gemini 5h",
+      "compact": true
+    },
+    {
+      "id": "fiveHourReset",
+      "raw": true
+    },
+    {
+      "id": "weeklyBar",
+      "label": "7d",
+      "compact": true
+    },
+    {
+      "id": "weeklyReset",
+      "raw": true
+    },
+    {
+      "id": "lineBreak"
+    },
+    {
+      "id": "thirdPartyFiveHour",
+      "label": "Claude 5h",
+      "compact": true
+    },
+    {
+      "id": "thirdPartyWeekly",
+      "label": "7d",
+      "compact": true
+    }
+  ]
+}
